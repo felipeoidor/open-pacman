@@ -13,6 +13,11 @@ const OPPOSITE = { left: 'right', right: 'left', up: 'down', down: 'up' };
 const PACMAN_SPEED = 0.125; // 1/8 celda/frame -> alinea cada 8 frames
 const GHOST_SPEED = 0.1;    // 1/10 celda/frame
 
+const PINKY_LOOKAHEAD = 4;      // celdas adelante de Pac-Man
+const INKY_LOOKAHEAD = 2;       // celdas adelante para el vector de Inky
+const CLYDE_CHASE_DISTANCE = 8; // celdas, distancia euclidiana
+const CLYDE_SCATTER_CELL = { x: 1, y: 29 }; // esquina inferior izquierda transitable
+
 // Crea una partida nueva. Copia MAZE (pristino) a game.grid para poder comer
 // dots sin destruir el original, y reiniciar.
 function createGame() {
@@ -39,7 +44,7 @@ function createGame() {
     ghosts: GHOST_STARTS.map( ( g ) => ( {
       x: g.x,
       y: g.y,
-      dir: 'up',
+      dir: g.dir,
       speed: GHOST_SPEED,
       kind: g.kind,
     } ) ),
@@ -110,35 +115,157 @@ function movePacman( game ) {
   wrapTunnel( p, width );
 }
 
-function decideGhost( game, g ) {
-  const grid = game.grid;
-  const p = game.pacman;
+function inBounds( grid, x, y ) {
+  return y >= 0 && y < grid.length && x >= 0 && x < grid[ 0 ].length;
+}
 
-  const options = Object.keys( DIRS ).filter(
-    ( dir ) => dir !== OPPOSITE[ g.dir ] && canMove( grid, g.x, g.y, dir, 'ghost' )
-  );
-  // Sin salida (callejon): permitir el giro de 180.
-  const choices = options.length ? options : [ '' + OPPOSITE[ g.dir ] ];
+function isWalkable( grid, x, y, actor ) {
+  if ( y < 0 || y >= grid.length ) return false;
+  // Tunnel exits are walkable on tunnel row.
+  if ( y === TUNNEL_ROW && ( x < 0 || x >= grid[ 0 ].length ) ) return true;
+  if ( x < 0 || x >= grid[ 0 ].length ) return false;
+  return !isWall( grid, x, y, actor );
+}
 
-  if ( g.kind === 'hunter' ) {
-    const px = Math.round( p.x );
-    const py = Math.round( p.y );
-    let best = choices[ 0 ];
-    let bestDist = Infinity;
-    for ( const dir of choices ) {
-      const d = DIRS[ dir ];
-      const nx = g.x + d.x;
-      const ny = g.y + d.y;
-      const dist = Math.abs( nx - px ) + Math.abs( ny - py );
+function wrapX( x, width ) {
+  if ( x < 0 ) return x + width;
+  if ( x >= width ) return x - width;
+  return x;
+}
+
+function clamp( v, min, max ) {
+  return Math.max( min, Math.min( max, v ) );
+}
+
+// Find the walkable, reachable cell closest to target (Manhattan distance),
+// used when the target itself is a wall or out of bounds.
+function resolveTarget( grid, target ) {
+  const width = grid[ 0 ].length;
+  const height = grid.length;
+  const tx = clamp( Math.round( target.x ), 0, width - 1 );
+  const ty = clamp( Math.round( target.y ), 0, height - 1 );
+  if ( isWalkable( grid, tx, ty, 'ghost' ) ) return { x: tx, y: ty };
+
+  let best = null;
+  let bestDist = Infinity;
+  for ( let y = 0; y < height; y++ ) {
+    for ( let x = 0; x < width; x++ ) {
+      if ( !isWalkable( grid, x, y, 'ghost' ) ) continue;
+      const dist = Math.abs( x - tx ) + Math.abs( y - ty );
       if ( dist < bestDist ) {
         bestDist = dist;
-        best = dir;
+        best = { x, y };
       }
     }
-    g.dir = best;
-  } else {
-    g.dir = choices[ Math.floor( Math.random() * choices.length ) ];
   }
+  return best || { x: tx, y: ty };
+}
+
+// Primera direccion de la ruta mas corta desde (x,y) hacia la celda
+// transitable alcanzable mas cercana a target. null si no hay ruta.
+function shortestPathDir( grid, from, target, forbiddenDir ) {
+  const width = grid[ 0 ].length;
+  const startX = Math.round( from.x );
+  const startY = Math.round( from.y );
+  const goal = resolveTarget( grid, target );
+
+  const options = Object.keys( DIRS ).filter(
+    ( dir ) => dir !== forbiddenDir && canMove( grid, startX, startY, dir, 'ghost' )
+  );
+  const choices = options.length ? options : ( forbiddenDir && canMove( grid, startX, startY, forbiddenDir, 'ghost' ) ? [ forbiddenDir ] : [] );
+  if ( !choices.length ) return null;
+  if ( choices.length === 1 ) return choices[ 0 ];
+
+  // BFS over cells to get shortest distance from each candidate's next cell to goal.
+  const key = ( x, y ) => y + ':' + x;
+  const dist = new Map();
+  const queue = [ { x: goal.x, y: goal.y } ];
+  dist.set( key( goal.x, goal.y ), 0 );
+
+  for ( let i = 0; i < queue.length; i++ ) {
+    const cur = queue[ i ];
+    const curDist = dist.get( key( cur.x, cur.y ) );
+    for ( const dir of Object.keys( DIRS ) ) {
+      const d = DIRS[ dir ];
+      let nx = cur.x + d.x;
+      const ny = cur.y + d.y;
+      if ( ny === TUNNEL_ROW && ( nx < 0 || nx >= width ) ) {
+        nx = wrapX( nx, width );
+      } else if ( !inBounds( grid, nx, ny ) ) {
+        continue;
+      }
+      if ( !isWalkable( grid, nx, ny, 'ghost' ) ) continue;
+      const k = key( nx, ny );
+      if ( dist.has( k ) ) continue;
+      dist.set( k, curDist + 1 );
+      queue.push( { x: nx, y: ny } );
+    }
+  }
+
+  let best = choices[ 0 ];
+  let bestDist = Infinity;
+  for ( const dir of choices ) {
+    const d = DIRS[ dir ];
+    let nx = startX + d.x;
+    const ny = startY + d.y;
+    if ( ny === TUNNEL_ROW && ( nx < 0 || nx >= width ) ) nx = wrapX( nx, width );
+    const k = key( nx, ny );
+    // If goal is unreachable, prefer direction that minimizes Manhattan distance.
+    const cellDist = dist.has( k ) ? dist.get( k ) : ( Math.abs( nx - goal.x ) + Math.abs( ny - goal.y ) + 10000 );
+    if ( cellDist < bestDist ) {
+      bestDist = cellDist;
+      best = dir;
+    }
+  }
+  return best;
+}
+
+function getGhostTarget( game, g ) {
+  const p = game.pacman;
+  const px = Math.round( p.x );
+  const py = Math.round( p.y );
+  const pDir = DIRS[ p.dir ] || DIRS.left;
+
+  if ( g.kind === 'blinky' ) {
+    return { x: px, y: py };
+  }
+
+  if ( g.kind === 'pinky' ) {
+    return { x: px + pDir.x * PINKY_LOOKAHEAD, y: py + pDir.y * PINKY_LOOKAHEAD };
+  }
+
+  if ( g.kind === 'inky' ) {
+    const aheadX = px + pDir.x * INKY_LOOKAHEAD;
+    const aheadY = py + pDir.y * INKY_LOOKAHEAD;
+    const blinky = game.ghosts.find( ( ghost ) => ghost.kind === 'blinky' ) || g;
+    const bx = Math.round( blinky.x );
+    const by = Math.round( blinky.y );
+    return { x: aheadX * 2 - bx, y: aheadY * 2 - by };
+  }
+
+  if ( g.kind === 'clyde' ) {
+    const dx = g.x - px;
+    const dy = g.y - py;
+    const dist = Math.sqrt( dx * dx + dy * dy );
+    if ( dist > CLYDE_CHASE_DISTANCE ) return { x: px, y: py };
+    return { x: CLYDE_SCATTER_CELL.x, y: CLYDE_SCATTER_CELL.y };
+  }
+
+  return { x: px, y: py };
+}
+
+function decideGhost( game, g ) {
+  const grid = game.grid;
+  const target = getGhostTarget( game, g );
+  const nextDir = shortestPathDir( grid, g, target, OPPOSITE[ g.dir ] );
+  if ( nextDir ) {
+    g.dir = nextDir;
+    return;
+  }
+  // Fallback: keep current direction if possible, otherwise any valid direction.
+  if ( canMove( grid, Math.round( g.x ), Math.round( g.y ), g.dir, 'ghost' ) ) return;
+  const options = Object.keys( DIRS ).filter( ( dir ) => canMove( grid, Math.round( g.x ), Math.round( g.y ), dir, 'ghost' ) );
+  if ( options.length ) g.dir = options[ 0 ];
 }
 
 function moveGhost( game, g ) {
@@ -165,9 +292,10 @@ function resetPositions( game ) {
   p.dir = 'left';
   p.nextDir = null;
   game.ghosts.forEach( ( g, i ) => {
-    g.x = GHOST_STARTS[ i ].x;
-    g.y = GHOST_STARTS[ i ].y;
-    g.dir = 'up';
+    const start = GHOST_STARTS[ i ];
+    g.x = start.x;
+    g.y = start.y;
+    g.dir = start.dir;
   } );
 }
 
